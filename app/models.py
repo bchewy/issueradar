@@ -1,3 +1,5 @@
+"""Pydantic request/response models and enumerations for the search API."""
+
 from __future__ import annotations
 
 from enum import StrEnum
@@ -7,28 +9,43 @@ from pydantic import BaseModel, Field, model_validator
 
 
 class SearchType(StrEnum):
+    """Type of GitHub item to search for."""
+
     issue = "issue"
     pr = "pr"
     both = "both"
 
 
 class SearchState(StrEnum):
+    """Filter for the open/closed state of GitHub items."""
+
     open = "open"
     closed = "closed"
     all = "all"
 
 
 class SortBy(StrEnum):
+    """Sort field for search results."""
+
     updated = "updated"
     created = "created"
 
 
 class SortOrder(StrEnum):
+    """Sort direction for search results."""
+
     desc = "desc"
     asc = "asc"
 
 
 class SearchRequest(BaseModel):
+    """Incoming request body for the ``/v1/search`` endpoint.
+
+    Exactly one of ``repo`` or ``repos`` must be provided.  The validator
+    normalizes inputs, deduplicates repositories, and collapses whitespace in
+    the query and context fields.
+    """
+
     repo: str | None = None
     repos: list[str] | None = None
     query: str = Field(min_length=1)
@@ -51,6 +68,13 @@ class SearchRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_repo_inputs(self) -> "SearchRequest":
+        """Normalize and validate the ``repo`` / ``repos`` fields.
+
+        Raises:
+            ValueError: If both or neither of ``repo`` and ``repos`` are given,
+                if no valid repos remain after normalization, or if any repo
+                string is not in ``owner/repo`` format.
+        """
         has_repo = bool(self.repo)
         has_repos = bool(self.repos)
         if has_repo == has_repos:
@@ -90,6 +114,8 @@ class SearchRequest(BaseModel):
 
 
 class ResultSignals(BaseModel):
+    """Structured signals extracted from a search result (versions, OS, errors)."""
+
     versions: list[str] = Field(default_factory=list)
     os: list[str] = Field(default_factory=list)
     error_codes: list[str] = Field(default_factory=list)
@@ -97,6 +123,8 @@ class ResultSignals(BaseModel):
 
 
 class SearchResultItem(BaseModel):
+    """A single ranked search result returned to the client."""
+
     type: SearchType
     number: int
     title: str
@@ -115,6 +143,8 @@ class SearchResultItem(BaseModel):
 
 
 class SearchMeta(BaseModel):
+    """Metadata about a search operation (timing, caching, rate limits)."""
+
     rate_limit: dict[str, Any] = Field(default_factory=dict)
     cached: bool = False
     took_ms: int = 0
@@ -125,16 +155,29 @@ class SearchMeta(BaseModel):
 
 
 class SearchResponse(BaseModel):
+    """Top-level response for the ``/v1/search`` endpoint."""
+
     results: list[SearchResultItem]
     meta: SearchMeta
 
 
 class RepoValidateRequest(BaseModel):
+    """Request body for the ``/v1/repos/validate`` endpoint.
+
+    Exactly one of ``repo`` or ``repos`` must be provided.
+    """
+
     repo: str | None = None
     repos: list[str] | None = None
 
     @model_validator(mode="after")
     def validate_repo_inputs(self) -> "RepoValidateRequest":
+        """Normalize and validate the ``repo`` / ``repos`` fields.
+
+        Raises:
+            ValueError: If both or neither of ``repo`` and ``repos`` are given,
+                if no valid repos remain, or if the format is incorrect.
+        """
         has_repo = bool(self.repo)
         has_repos = bool(self.repos)
         if has_repo == has_repos:
@@ -166,6 +209,8 @@ class RepoValidateRequest(BaseModel):
 
 
 class RepoValidationResult(BaseModel):
+    """Validation outcome for a single repository."""
+
     repo: str
     exists: bool
     accessible: bool
@@ -175,5 +220,7 @@ class RepoValidationResult(BaseModel):
 
 
 class RepoValidateResponse(BaseModel):
+    """Top-level response for the ``/v1/repos/validate`` endpoint."""
+
     results: list[RepoValidationResult]
     warnings: list[str] = Field(default_factory=list)

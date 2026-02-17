@@ -1,3 +1,9 @@
+"""Application configuration loaded from environment variables and .env files.
+
+Uses pydantic-settings to define typed, validated configuration with sensible
+defaults for GitHub API interaction, LLM reranking, caching, and OAuth.
+"""
+
 from functools import lru_cache
 
 from pydantic import Field
@@ -5,6 +11,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    """Central configuration for the application.
+
+    All fields can be overridden via environment variables or a ``.env`` file.
+    """
+
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     app_name: str = "GitHub Issues/PR Relevance Finder"
@@ -38,4 +49,5 @@ class Settings(BaseSettings):
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
+    """Return a cached singleton ``Settings`` instance."""
     return Settings()

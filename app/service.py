@@ -1,3 +1,9 @@
+"""Core search orchestration service.
+
+Coordinates GitHub API calls, candidate preparation, LLM-based reranking, and
+result enrichment to produce a ranked list of relevant issues and pull requests.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -23,6 +29,12 @@ from app.utils import compact_text, tokenize
 
 @dataclass
 class MetaAccumulator:
+    """Accumulates metadata from multiple GitHub API calls.
+
+    Merges warnings, rate-limit info, and counters across parallel requests
+    so that a single ``SearchMeta`` can be built for the response.
+    """
+
     cached: bool = False
     rate_limited: bool = False
     warnings: list[str] = field(default_factory=list)
@@ -31,6 +43,11 @@ class MetaAccumulator:
     candidates_searched: int = 0
 
     def merge(self, meta: GitHubCallMeta) -> None:
+        """Incorporate metadata from a single GitHub API call.
+
+        Args:
+            meta: Metadata returned by a ``GitHubClient`` method.
+        """
         self.cached = self.cached or meta.cached
         self.rate_limited = self.rate_limited or meta.rate_limited
         self.warnings.extend(meta.warnings)
@@ -39,6 +56,14 @@ class MetaAccumulator:
         self.total_found += meta.total_count
 
     def build(self, *, took_ms: int) -> SearchMeta:
+        """Produce a ``SearchMeta`` response model from accumulated data.
+
+        Args:
+            took_ms: Total elapsed wall-clock time in milliseconds.
+
+        Returns:
+            A ``SearchMeta`` instance summarizing the search operation.
+        """
         deduped_warnings = list(dict.fromkeys(self.warnings))
 
         remaining_values: list[int] = []
@@ -82,6 +107,14 @@ class MetaAccumulator:
 
 
 class SearchService:
+    """Orchestrates the end-to-end search, rerank, and enrichment pipeline.
+
+    Args:
+        settings: Application configuration.
+        github_client: Client for GitHub API requests.
+        reranker: LLM-based relevance reranker.
+    """
+
     def __init__(
         self,
         settings: Settings,
@@ -99,6 +132,16 @@ class SearchService:
         github_token: str | None,
         llm_api_key: str | None,
     ) -> SearchResponse:
+        """Execute a full search: query GitHub, rerank candidates, enrich top results.
+
+        Args:
+            request: The validated search request from the client.
+            github_token: Optional GitHub API token for authenticated requests.
+            llm_api_key: Optional OpenAI API key for LLM reranking.
+
+        Returns:
+            A ``SearchResponse`` containing ranked results and metadata.
+        """
         started = time.perf_counter()
         meta_acc = MetaAccumulator()
 
@@ -215,6 +258,15 @@ class SearchService:
         *,
         github_token: str | None,
     ) -> RepoValidateResponse:
+        """Validate that the given repositories exist and are accessible.
+
+        Args:
+            repos: List of ``owner/repo`` strings to validate.
+            github_token: Optional GitHub API token.
+
+        Returns:
+            A ``RepoValidateResponse`` with per-repo validation results.
+        """
         semaphore = asyncio.Semaphore(self.settings.github_max_concurrency)
         warnings: list[str] = []
 
@@ -265,6 +317,18 @@ class SearchService:
         request: SearchRequest,
         github_token: str | None,
     ) -> tuple[list[dict[str, Any]], GitHubCallMeta]:
+        """Search a single repository and annotate results with repo metadata.
+
+        Args:
+            repo: Repository in ``owner/repo`` format.
+            repo_pool: Maximum number of candidates to fetch for this repo.
+            request: The original search request.
+            github_token: Optional GitHub API token.
+
+        Returns:
+            A tuple of ``(items, meta)`` where each item is annotated with
+            ``_repo`` and ``_search_score`` keys.
+        """
         items, meta = await self.github_client.search_issues(
             repo=repo,
             query=self._build_user_search_text(request),
@@ -297,6 +361,17 @@ class SearchService:
         github_token: str | None,
         meta_acc: MetaAccumulator,
     ) -> list[dict[str, Any]]:
+        """Fetch full issue details, comments, and PR files for each candidate.
+
+        Args:
+            candidates: Raw search result items to enrich.
+            request: The original search request (controls what to fetch).
+            github_token: Optional GitHub API token.
+            meta_acc: Accumulator for metadata across all API calls.
+
+        Returns:
+            A list of fully enriched candidate dicts.
+        """
         semaphore = asyncio.Semaphore(self.settings.github_max_concurrency)
 
         async def enrich_one(item: dict[str, Any]) -> dict[str, Any] | None:
@@ -421,6 +496,17 @@ class SearchService:
         github_token: str | None,
         meta_acc: MetaAccumulator,
     ) -> None:
+        """Fetch additional details (comments, PR files) for the top-ranked candidates.
+
+        Mutates the candidate dicts in-place by adding ``comments`` and
+        ``pr_files`` keys.
+
+        Args:
+            candidates: The top-ranked candidate dicts to enrich.
+            request: The original search request.
+            github_token: Optional GitHub API token.
+            meta_acc: Accumulator for metadata across all API calls.
+        """
         semaphore = asyncio.Semaphore(self.settings.github_max_concurrency)
 
         async def enrich_one(candidate: dict[str, Any]) -> None:
@@ -475,6 +561,17 @@ class SearchService:
 
     @staticmethod
     def _prepare_candidates(raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Normalize raw GitHub search items into a uniform candidate format.
+
+        Extracts and flattens fields like labels, author, and item ID from the
+        GitHub API response structure.
+
+        Args:
+            raw_items: Items returned by the GitHub search API.
+
+        Returns:
+            A list of normalized candidate dicts.
+        """
         prepared: list[dict[str, Any]] = []
         for item in raw_items:
             repo = item.get("_repo")
@@ -523,6 +620,15 @@ class SearchService:
 
     @staticmethod
     def _split_candidate_pool(total_pool: int, repos: list[str]) -> list[tuple[str, int]]:
+        """Distribute the candidate pool evenly across repositories.
+
+        Args:
+            total_pool: Total number of candidates to fetch.
+            repos: List of ``owner/repo`` strings.
+
+        Returns:
+            A list of ``(repo, allocation)`` tuples.
+        """
         if not repos:
             return []
 
@@ -543,6 +649,14 @@ class SearchService:
 
     @staticmethod
     def _dedupe_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Remove duplicate candidates based on ``node_id``, ``url``, or ``html_url``.
+
+        Args:
+            candidates: Raw candidate dicts that may contain duplicates.
+
+        Returns:
+            A deduplicated list preserving original order.
+        """
         deduped: list[dict[str, Any]] = []
         seen: set[str] = set()
 
@@ -559,6 +673,16 @@ class SearchService:
 
     @staticmethod
     def _extract_repo(item: dict[str, Any]) -> str | None:
+        """Extract the ``owner/repo`` string from a GitHub search result item.
+
+        Tries ``repository_url`` first, then falls back to ``html_url``.
+
+        Args:
+            item: A single item from the GitHub search API response.
+
+        Returns:
+            The repository in ``owner/repo`` format, or ``None`` if not found.
+        """
         repository_url = item.get("repository_url")
         if isinstance(repository_url, str) and "/repos/" in repository_url:
             return repository_url.split("/repos/", 1)[1].strip("/")
@@ -573,6 +697,14 @@ class SearchService:
 
     @staticmethod
     def _build_user_search_text(request: SearchRequest) -> str:
+        """Combine the query and optional context into a single search string.
+
+        Args:
+            request: The search request containing query and context fields.
+
+        Returns:
+            The combined search text.
+        """
         if request.context:
             return f"{request.query}\n{request.context}"
         return request.query
@@ -585,6 +717,20 @@ class SearchService:
         context: str | None,
         max_comments: int,
     ) -> list[str]:
+        """Select the most query-relevant comments from a list.
+
+        Scores comments by keyword overlap with the query, breaking ties by
+        recency.  Falls back to the first N comments if none match.
+
+        Args:
+            comments_payload: Raw comment dicts from the GitHub API.
+            query: The user's search query.
+            context: Optional additional context.
+            max_comments: Maximum number of comments to return.
+
+        Returns:
+            A list of compacted comment body strings.
+        """
         if not comments_payload or max_comments <= 0:
             return []
 

@@ -1,3 +1,5 @@
+"""Async GitHub API client with caching, retry logic, and rate-limit handling."""
+
 from __future__ import annotations
 
 import asyncio
@@ -15,6 +17,8 @@ from app.utils import auth_fingerprint, sha256_text
 
 @dataclass
 class GitHubCallMeta:
+    """Metadata collected from a single GitHub API interaction."""
+
     cached: bool = False
     rate_limited: bool = False
     warnings: list[str] = field(default_factory=list)
@@ -24,6 +28,8 @@ class GitHubCallMeta:
 
 @dataclass
 class RequestResult:
+    """Raw result of an HTTP request to the GitHub API."""
+
     payload: Any | None
     status_code: int
     headers: dict[str, str]
@@ -32,6 +38,13 @@ class RequestResult:
 
 
 class GitHubAPIError(RuntimeError):
+    """Raised when a GitHub API request fails with a non-recoverable status.
+
+    Attributes:
+        status_code: The HTTP status code returned by GitHub.
+        rate_limited: Whether the failure was caused by rate limiting.
+    """
+
     def __init__(self, status_code: int, message: str, *, rate_limited: bool = False):
         super().__init__(message)
         self.status_code = status_code
@@ -39,6 +52,18 @@ class GitHubAPIError(RuntimeError):
 
 
 class GitHubClient:
+    """High-level async client for the GitHub REST API.
+
+    Provides methods for searching issues, fetching issue/PR details and
+    comments, and validating repository accessibility.  Results are cached
+    in a shared ``MemoryTTLCache`` and conditional requests (ETag) are used
+    where possible.
+
+    Args:
+        settings: Application configuration.
+        cache: Shared in-memory TTL cache instance.
+    """
+
     def __init__(self, settings: Settings, cache: MemoryTTLCache) -> None:
         self.settings = settings
         self.cache = cache
@@ -53,6 +78,7 @@ class GitHubClient:
         )
 
     async def close(self) -> None:
+        """Close the underlying HTTP client and release resources."""
         await self._http.aclose()
 
     def build_search_query(
@@ -65,6 +91,20 @@ class GitHubClient:
         labels_include: list[str],
         labels_exclude: list[str],
     ) -> tuple[str, list[str]]:
+        """Construct a GitHub search query string from structured parameters.
+
+        Args:
+            query: Free-text search terms from the user.
+            repo: Repository in ``owner/repo`` format.
+            search_type: Filter to issues, PRs, or both.
+            state: Filter by open/closed state.
+            labels_include: Labels that must be present.
+            labels_exclude: Labels that must be absent.
+
+        Returns:
+            A tuple of ``(query_string, warnings)`` where *warnings* notes
+            any truncation applied to the query text.
+        """
         warnings: list[str] = []
         compact_query = " ".join(query.split())
         if len(compact_query) > self.settings.github_query_max_chars:
@@ -105,6 +145,27 @@ class GitHubClient:
         order: str,
         token: str | None,
     ) -> tuple[list[dict[str, Any]], GitHubCallMeta]:
+        """Search GitHub issues and pull requests.
+
+        Uses the GitHub ``/search/issues`` endpoint with caching and ETag-based
+        conditional requests.
+
+        Args:
+            repo: Repository in ``owner/repo`` format.
+            query: Free-text search terms.
+            search_type: Filter to issues, PRs, or both.
+            state: Filter by open/closed state.
+            labels_include: Required labels.
+            labels_exclude: Excluded labels.
+            per_page: Number of results per page (clamped to 1-100).
+            sort: Sort field (e.g. ``"updated"``).
+            order: Sort direction (``"asc"`` or ``"desc"``).
+            token: Optional GitHub API token.
+
+        Returns:
+            A tuple of ``(items, meta)`` where *items* is the list of raw
+            issue/PR dicts from GitHub and *meta* carries cache/rate-limit info.
+        """
         q, query_warnings = self.build_search_query(
             query=query,
             repo=repo,
@@ -181,6 +242,17 @@ class GitHubClient:
         number: int,
         token: str | None,
     ) -> tuple[dict[str, Any] | None, GitHubCallMeta]:
+        """Fetch a single issue by number.
+
+        Args:
+            repo: Repository in ``owner/repo`` format.
+            number: Issue number.
+            token: Optional GitHub API token.
+
+        Returns:
+            A tuple of ``(payload, meta)``.  *payload* is ``None`` when the
+            issue is not found (404).
+        """
         key = self._cache_key("issue", repo, str(number), auth_fingerprint(token))
         cached = self.cache.get(key)
         if cached:
@@ -217,6 +289,17 @@ class GitHubClient:
         token: str | None,
         limit: int | None = None,
     ) -> tuple[list[dict[str, Any]], GitHubCallMeta]:
+        """Fetch comments for an issue or pull request.
+
+        Args:
+            repo: Repository in ``owner/repo`` format.
+            number: Issue/PR number.
+            token: Optional GitHub API token.
+            limit: Maximum number of comments to retrieve (defaults to config).
+
+        Returns:
+            A tuple of ``(comments, meta)``.  *comments* is an empty list on 404.
+        """
         if limit is None:
             limit = self.settings.github_comment_limit
 
@@ -257,6 +340,16 @@ class GitHubClient:
         number: int,
         token: str | None,
     ) -> tuple[dict[str, Any] | None, GitHubCallMeta]:
+        """Fetch pull request details by number.
+
+        Args:
+            repo: Repository in ``owner/repo`` format.
+            number: Pull request number.
+            token: Optional GitHub API token.
+
+        Returns:
+            A tuple of ``(payload, meta)``.  *payload* is ``None`` on 404.
+        """
         key = self._cache_key("pr", repo, str(number), auth_fingerprint(token))
         cached = self.cache.get(key)
         if cached:
@@ -291,6 +384,16 @@ class GitHubClient:
         number: int,
         token: str | None,
     ) -> tuple[list[dict[str, Any]], GitHubCallMeta]:
+        """Fetch the list of files changed in a pull request.
+
+        Args:
+            repo: Repository in ``owner/repo`` format.
+            number: Pull request number.
+            token: Optional GitHub API token.
+
+        Returns:
+            A tuple of ``(files, meta)``.  *files* is an empty list on 404.
+        """
         key = self._cache_key("pr_files", repo, str(number), auth_fingerprint(token))
         cached = self.cache.get(key)
         if cached:
@@ -321,6 +424,16 @@ class GitHubClient:
     async def validate_repo(
         self, repo: str, token: str | None
     ) -> tuple[dict[str, Any] | None, GitHubCallMeta]:
+        """Check whether a repository exists and is accessible.
+
+        Args:
+            repo: Repository in ``owner/repo`` format.
+            token: Optional GitHub API token.
+
+        Returns:
+            A tuple of ``(payload, meta)``.  *payload* is ``None`` when the
+            repository is not found.
+        """
         result = await self._request_json(
             method="GET",
             path=f"/repos/{repo}",
@@ -352,6 +465,26 @@ class GitHubClient:
         allow_404: bool = False,
         allow_304: bool = False,
     ) -> RequestResult:
+        """Execute an HTTP request against the GitHub API with retry logic.
+
+        Retries on 5xx errors and rate-limit responses using exponential
+        backoff.  Raises ``GitHubAPIError`` for non-recoverable failures.
+
+        Args:
+            method: HTTP method (``"GET"``, ``"POST"``, etc.).
+            path: API path relative to the base URL.
+            token: Optional bearer token for authentication.
+            params: Query parameters.
+            headers: Additional request headers.
+            allow_404: If ``True``, return a result instead of raising on 404.
+            allow_304: If ``True``, return a result instead of raising on 304.
+
+        Returns:
+            A ``RequestResult`` with the parsed payload and response metadata.
+
+        Raises:
+            GitHubAPIError: On non-recoverable HTTP errors.
+        """
         request_headers: dict[str, str] = {}
         if headers:
             request_headers.update(headers)
@@ -420,6 +553,7 @@ class GitHubClient:
 
     @staticmethod
     def _safe_json(response: httpx.Response) -> Any:
+        """Attempt to parse the response body as JSON, returning ``None`` on failure."""
         try:
             return response.json()
         except ValueError:
@@ -427,6 +561,7 @@ class GitHubClient:
 
     @staticmethod
     def _extract_error_message(payload: Any) -> str | None:
+        """Extract the ``message`` field from a GitHub error response payload."""
         if isinstance(payload, dict):
             message = payload.get("message")
             if isinstance(message, str):
@@ -435,6 +570,7 @@ class GitHubClient:
 
     @staticmethod
     def _is_rate_limited(status: int, payload: Any, headers: dict[str, str]) -> bool:
+        """Determine whether the response indicates a rate-limit condition."""
         if status == 429:
             return True
 
@@ -453,6 +589,18 @@ class GitHubClient:
         return "rate limit" in message or "secondary" in message
 
     def _backoff_seconds(self, headers: dict[str, str], attempt: int) -> float:
+        """Calculate the backoff delay before retrying a failed request.
+
+        Respects ``Retry-After`` headers when present, otherwise uses
+        exponential backoff with jitter.
+
+        Args:
+            headers: Response headers from the failed request.
+            attempt: Zero-based retry attempt index.
+
+        Returns:
+            Number of seconds to sleep before the next attempt.
+        """
         retry_after = headers.get("retry-after")
         if retry_after:
             try:
@@ -465,6 +613,7 @@ class GitHubClient:
 
     @staticmethod
     def _rate_limit_from_headers(headers: dict[str, str]) -> dict[str, Any]:
+        """Extract rate-limit metadata from GitHub response headers."""
         result: dict[str, Any] = {}
         for key in ("x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset", "x-ratelimit-resource"):
             if key in headers:
@@ -473,5 +622,6 @@ class GitHubClient:
 
     @staticmethod
     def _cache_key(prefix: str, *parts: str) -> str:
+        """Build a deterministic cache key from a prefix and variable parts."""
         text = "|".join(parts)
         return f"{prefix}:{sha256_text(text)}"

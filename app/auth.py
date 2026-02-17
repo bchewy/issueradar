@@ -1,3 +1,10 @@
+"""GitHub OAuth authentication routes.
+
+Implements the OAuth 2.0 authorization code flow for GitHub, storing the
+access token in the user's session.  Also provides ``/auth/me`` for session
+introspection and ``/auth/logout`` for session teardown.
+"""
+
 from __future__ import annotations
 
 import secrets
@@ -17,6 +24,14 @@ USER_INFO_TTL_SECONDS = 300
 
 @router.get("/github/login")
 async def github_login(request: Request) -> RedirectResponse:
+    """Initiate the GitHub OAuth flow by redirecting to GitHub's authorization page.
+
+    Generates a random ``state`` parameter, stores it in the session, and
+    redirects the user to GitHub for authorization.
+
+    Raises:
+        HTTPException: If ``github_client_id`` is not configured.
+    """
     settings = request.app.state.container.settings
     if not settings.github_client_id:
         raise HTTPException(status_code=400, detail="GitHub OAuth is not configured")
@@ -36,6 +51,15 @@ async def github_login(request: Request) -> RedirectResponse:
 
 @router.get("/github/callback")
 async def github_callback(request: Request, code: str, state: str) -> RedirectResponse:
+    """Handle the OAuth callback from GitHub.
+
+    Validates the ``state`` parameter, exchanges the authorization *code* for
+    an access token, stores the token in the session, and redirects to the
+    application root.
+
+    Raises:
+        HTTPException: On state mismatch or token exchange failure.
+    """
     stored_state = request.session.get("oauth_state")
     if not stored_state or state != stored_state:
         raise HTTPException(status_code=400, detail="OAuth state mismatch")
@@ -65,6 +89,12 @@ async def github_callback(request: Request, code: str, state: str) -> RedirectRe
 
 @router.get("/me")
 async def me(request: Request) -> dict:
+    """Return the current user's login status and profile information.
+
+    Caches the GitHub user info in the session for ``USER_INFO_TTL_SECONDS``
+    to reduce API calls.  Returns ``{"logged_in": False}`` when not
+    authenticated or if the stored token has been revoked.
+    """
     token = request.session.get("github_token")
     if not token:
         return {"logged_in": False}
@@ -117,5 +147,10 @@ async def me(request: Request) -> dict:
 
 @router.post("/logout")
 async def logout(request: Request) -> dict:
+    """Clear the session, effectively logging the user out.
+
+    Returns:
+        A dict with ``{"ok": True}`` on success.
+    """
     request.session.clear()
     return {"ok": True}

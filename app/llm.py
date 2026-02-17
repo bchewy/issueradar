@@ -1,3 +1,9 @@
+"""LLM-powered relevance reranking for GitHub search candidates.
+
+Uses OpenAI's structured-output API to score and summarize candidate issues/PRs
+against a user query, with a keyword-overlap fallback when the LLM is unavailable.
+"""
+
 from __future__ import annotations
 
 import json
@@ -60,6 +66,7 @@ RERANK_SCHEMA: dict[str, Any] = {
     "required": ["results"],
     "additionalProperties": False,
 }
+"""JSON Schema for the structured LLM reranking response."""
 
 
 _VERSION_REGEX = re.compile(r"\bv?\d+\.\d+(?:\.\d+)?\b")
@@ -70,6 +77,8 @@ _OS_TERMS = ("windows", "win11", "win10", "macos", "osx", "linux", "ubuntu", "de
 
 @dataclass
 class RankedItem:
+    """A single candidate after relevance ranking."""
+
     item_id: str
     relevance_score: int
     summary: str
@@ -78,6 +87,17 @@ class RankedItem:
 
 
 class RelevanceReranker:
+    """Reranks GitHub search candidates by relevance to a user query.
+
+    Attempts LLM-based reranking via OpenAI first, falling back to a
+    keyword-overlap heuristic when the LLM is disabled, unavailable, or fails.
+    Results are cached to avoid redundant API calls.
+
+    Args:
+        settings: Application configuration.
+        cache: Shared in-memory TTL cache instance.
+    """
+
     def __init__(self, settings: Settings, cache: MemoryTTLCache) -> None:
         self.settings = settings
         self.cache = cache
@@ -90,6 +110,21 @@ class RelevanceReranker:
         candidates: list[dict[str, Any]],
         api_key: str | None,
     ) -> tuple[dict[str, RankedItem], list[str], bool]:
+        """Score and rank candidates by relevance to the user's query.
+
+        Args:
+            query: The user's search query text.
+            context: Optional additional context provided by the user.
+            candidates: List of candidate dicts (with ``item_id``, ``title``,
+                ``body``, etc.).
+            api_key: Optional OpenAI API key override.
+
+        Returns:
+            A tuple of ``(ranked_map, warnings, from_cache)`` where
+            *ranked_map* maps item IDs to ``RankedItem`` instances,
+            *warnings* lists any issues encountered, and *from_cache* indicates
+            whether the result came from the cache.
+        """
         warnings: list[str] = []
         if not candidates:
             return {}, warnings, False
@@ -143,6 +178,20 @@ class RelevanceReranker:
         compact_candidates: list[dict[str, Any]],
         api_key: str,
     ) -> dict[str, Any]:
+        """Call the OpenAI API to rerank candidates using structured output.
+
+        Args:
+            query: The user's search query.
+            context: Optional additional context.
+            compact_candidates: Truncated candidate data for the prompt.
+            api_key: OpenAI API key.
+
+        Returns:
+            The parsed JSON response from the LLM.
+
+        Raises:
+            ValueError: If the LLM output cannot be parsed as a JSON object.
+        """
         client = AsyncOpenAI(api_key=api_key, timeout=self.settings.llm_timeout_seconds)
 
         system_prompt = (
@@ -195,6 +244,20 @@ class RelevanceReranker:
 
     @staticmethod
     def _extract_output_text(response: Any) -> str:
+        """Extract the text content from an OpenAI response object.
+
+        Handles both the ``output_text`` shortcut attribute and the nested
+        ``output[].content[].text`` structure.
+
+        Args:
+            response: The OpenAI API response.
+
+        Returns:
+            The concatenated text output.
+
+        Raises:
+            ValueError: If no text content can be extracted.
+        """
         output_text = getattr(response, "output_text", None)
         if isinstance(output_text, str) and output_text.strip():
             return output_text
@@ -226,6 +289,14 @@ class RelevanceReranker:
         return merged
 
     def _compact_candidates(self, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Truncate candidate fields to fit within LLM context limits.
+
+        Args:
+            candidates: Raw candidate dicts from the search pipeline.
+
+        Returns:
+            A list of candidates with bodies, comments, and file lists trimmed.
+        """
         compact_candidates: list[dict[str, Any]] = []
         for candidate in candidates:
             compact_candidates.append(
@@ -257,6 +328,19 @@ class RelevanceReranker:
         context: str | None,
         candidates: list[dict[str, Any]],
     ) -> dict[str, RankedItem]:
+        """Rank candidates using keyword-overlap heuristics when the LLM is unavailable.
+
+        Tokenizes both the query and each candidate's text, then scores based
+        on the fraction of query tokens found in the candidate.
+
+        Args:
+            query: The user's search query text.
+            context: Optional additional context.
+            candidates: Candidate dicts to rank.
+
+        Returns:
+            A mapping of item IDs to ``RankedItem`` instances.
+        """
         query_text = f"{query}\n{context or ''}"
         query_tokens = tokenize(query_text)
 
@@ -306,6 +390,14 @@ class RelevanceReranker:
         return ranked
 
     def _parse_ranked_items(self, payload: dict[str, Any]) -> dict[str, RankedItem]:
+        """Parse the raw LLM JSON output into ``RankedItem`` instances.
+
+        Args:
+            payload: The parsed JSON response from the LLM.
+
+        Returns:
+            A mapping of item IDs to validated ``RankedItem`` instances.
+        """
         results = payload.get("results", []) if isinstance(payload, dict) else []
         parsed: dict[str, RankedItem] = {}
 
@@ -356,11 +448,13 @@ class RelevanceReranker:
 
     @staticmethod
     def _as_string_list(value: Any) -> list[str]:
+        """Coerce *value* to a list of non-empty strings."""
         if not isinstance(value, list):
             return []
         return [str(item).strip() for item in value if str(item).strip()]
 
     def _candidate_text(self, candidate: dict[str, Any]) -> str:
+        """Concatenate all textual fields of a candidate into a single string."""
         return "\n".join(
             [
                 candidate.get("title", ""),
@@ -371,6 +465,15 @@ class RelevanceReranker:
         )
 
     def _extract_signals(self, text: str) -> dict[str, list[str]]:
+        """Extract structured signals (versions, OS, error codes, stack frames) from text.
+
+        Args:
+            text: The combined text of a candidate issue/PR.
+
+        Returns:
+            A dict with keys ``versions``, ``os``, ``error_codes``, and
+            ``stack_frames``, each containing up to 8 extracted values.
+        """
         versions = sorted({match.group(0) for match in _VERSION_REGEX.finditer(text)})
 
         lowered = text.lower()
@@ -394,6 +497,12 @@ class RelevanceReranker:
         context: str | None,
         compact_candidates: list[dict[str, Any]],
     ) -> str:
+        """Generate a deterministic cache key for a reranking request.
+
+        The key incorporates the prompt version, query, context, and a
+        fingerprint of the candidate data so that cached results are
+        invalidated when any input changes.
+        """
         candidate_fingerprints = [
             sha256_text(json.dumps(candidate, sort_keys=True, ensure_ascii=True))
             for candidate in compact_candidates
